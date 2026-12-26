@@ -1,10 +1,11 @@
 use serde_json::json;
 use crate::interp::*;
 use crate::value::*;
-use super::context_menu::{accepts_null, has_prompt, is_pure_num};
+use super::context_menu::{accepts_null, has_prompt, is_pure_num, must_be_listed};
+use super::native_questions::NativeCall;
 
 impl Vm {
-    fn resolve_native_ref(&self, client: ObjId, mob: ObjId, spec: &serde_json::Value) -> Option<(Option<ObjId>, Value, Option<String>)> {
+    pub(super) fn resolve_native_ref(&self, client: ObjId, mob: ObjId, spec: &serde_json::Value) -> Option<(Option<ObjId>, Value, Option<String>)> {
         match spec["kind"].as_str()? {
             "null" => Some((None, Value::Null, None)),
             "text" => {
@@ -40,6 +41,11 @@ impl Vm {
                 }
                 Some((Some(turf), Value::Ref(turf), None))
             }
+            "turf_number" => {
+                let turf = self.turf_by_number(u32::try_from(spec["id"].as_u64()?).ok()?)?;
+                let in_view = self.clients.get(&client).is_some_and(|c| c.view_contains(turf));
+                (in_view && self.visible_to(mob, turf)).then_some((Some(turf), Value::Ref(turf), None))
+            }
             _ => None,
         }
     }
@@ -59,6 +65,27 @@ impl Vm {
             return Some((None, Value::Null, None));
         }
         self.resolve_native_ref(client, mob, spec)
+    }
+
+    pub(super) fn describe_native_click(&self, client: ObjId, mob: ObjId, msg: &serde_json::Value, refused: Option<&str>) -> String {
+        let spec = &msg[refused.unwrap_or("target")];
+        let id = match spec["kind"].as_str() {
+            Some("ref") => spec["id"].as_u64().and_then(|n| u32::try_from(n).ok())
+                .and_then(|wire| self.clients.get(&client)?.native.as_ref()?.wire_object(wire)),
+            Some("turf") => self.coords(mob).and_then(|(_, _, z)| {
+                self.grid.get(&(spec["x"].as_i64()? as i32, spec["y"].as_i64()? as i32, z)).copied()
+            }),
+            _ => None,
+        };
+        let what = match id.and_then(|id| Some((id, self.obj(id)?))) {
+            Some((id, o)) => format!(
+                "{} own={} screen={} view={} visible={}", self.type_path(o.ty), id == mob, self.client_screen_contains(client, id),
+                self.clients.get(&client).is_some_and(|c| c.view_contains(id)), self.visible_to(mob, id),
+            ),
+            None => "nothing by that number".into(),
+        };
+        let verdict = refused.map_or("passed on".into(), |part| format!("REFUSED for its {part}"));
+        format!("{} {verdict}: {spec} is {what}", msg["t"].as_str().unwrap_or(""))
     }
 
     fn resolve_native_params(msg: &serde_json::Value) -> String {
@@ -580,6 +607,9 @@ impl Vm {
             }
             return;
         }
+        if msg["t"] == "native_question" {
+            return self.answer_native_question(client, &msg);
+        }
         let Some(mob) = self.client_mob(client) else { return };
         let usr = Value::Ref(mob);
         let mut resolve_cmd: Option<(Vec<String>, bool)> = None;
@@ -602,143 +632,26 @@ impl Vm {
                 return;
             }
             Some("native_verb") => {
-                use dm::ast::{InputType, SettingMode};
-                use super::context_menu::Scope;
-                const TEXT_MASK: u32 = InputType::TEXT.bits()
-                    | InputType::MESSAGE.bits()
-                    | InputType::COMMAND_TEXT.bits()
-                    | InputType::PASSWORD.bits()
-                    | InputType::COLOR.bits()
-                    | InputType::KEY.bits()
-                    | InputType::ANYTHING.bits();
                 let Some(id) = msg["id"].as_u64().and_then(|v| u16::try_from(v).ok()) else { return };
-                let src_kind = msg["src_kind"].as_u64().unwrap_or(0);
-                let (verb, holder, is_atom_target) = {
-                    let Some(native) = self.clients.get(&client).and_then(|c| c.native.as_ref()) else { return };
-                    let Some(verb) = id
-                        .checked_sub(super::native_view::FIRST_VERB)
-                        .and_then(|i| native.verbs.get(usize::from(i)))
-                        .cloned()
-                    else {
-                        return;
-                    };
-                    match src_kind {
-                        2 if native.wire_id(mob).is_some_and(|wire| msg["src"].as_u64() == Some(u64::from(wire))) => {
-                            if !native.mob_verb_ids.contains(&id) {
-                                return;
-                            }
-                            (verb, mob, false)
-                        }
-                        8 => {
-                            if !native.client_verb_ids.contains(&id) {
-                                return;
-                            }
-                            (verb, client, false)
-                        }
-                        1..=4 => {
-                            let Some((Some(holder), _, _)) = self.resolve_native_ref(client, mob, &msg["src_ref"]) else { return };
-                            if !super::context_menu::VerbAccess::new(self, client, mob).has_verb(holder, &verb.proc, verb.owner) {
-                                return;
-                            }
-                            (verb, holder, true)
-                        }
-                        _ => return,
-                    }
-                };
-                let Some(exec_owner) = self.resolve_verb_owner(holder, &verb.proc, verb.owner) else { return };
+                let Some(NativeCall { verb, holder, exec_owner, is_atom_target }) = self.native_verb_call(client, mob, id, &msg) else { return };
                 let Some(raw_args) = msg["args"].as_array() else { return };
                 let Some(params) = self.verb_parameters(exec_owner, &verb.proc) else { return };
                 if raw_args.len() != verb.args.len() || raw_args.len() != params.len() { return; }
-                let mut args = Vec::with_capacity(raw_args.len());
-                let mut check_in_list = false;
-                for ((raw, &(mask, _)), param) in raw_args.iter().zip(verb.args.iter()).zip(params) {
-                    let scope = param.in_list.as_deref().map(|e| Scope::parse(e, SettingMode::In));
-                    let expr_list = scope == Some(Scope::Unsupported);
-                    let val = match raw["kind"].as_str() {
-                        Some("null") => {
-                            if !accepts_null(param) && mask & InputType::ANYTHING.bits() == 0 {
-                                return;
-                            }
-                            if param.in_list.is_some() && !accepts_null(param) {
-                                if !expr_list {
-                                    return;
-                                }
-                                check_in_list = true;
-                            }
-                            Value::Null
-                        }
-                        Some("text") => {
-                            if !param.var_type.type_path.is_empty() {
-                                return;
-                            }
-                            match scope {
-                                None => {
-                                    if mask & TEXT_MASK == 0 {
-                                        return;
-                                    }
-                                }
-                                Some(Scope::Unsupported) => {
-                                    if param.input_type.is_some_and(|t| t.bits() & TEXT_MASK == 0) {
-                                        return;
-                                    }
-                                    check_in_list = true;
-                                }
-                                Some(_) => return,
-                            }
-                            let Some(s) = raw["v"].as_str() else { return };
-                            Value::str(s)
-                        }
-                        Some("num") => {
-                            if !param.var_type.type_path.is_empty() {
-                                return;
-                            }
-                            match scope {
-                                None => {
-                                    if mask & (InputType::NUM.bits() | InputType::ANYTHING.bits()) == 0 {
-                                        return;
-                                    }
-                                }
-                                Some(Scope::Unsupported) => {
-                                    if param.input_type.is_some_and(|t| !t.intersects(InputType::NUM | InputType::ANYTHING)) {
-                                        return;
-                                    }
-                                    check_in_list = true;
-                                }
-                                Some(_) => return,
-                            }
-                            let Some(n) = raw["v"].as_f64().filter(|n| n.is_finite()) else { return };
-                            let n = n as f32;
-                            if !n.is_finite() {
-                                return;
-                            }
-                            Value::Num(n)
-                        }
-                        Some("ref" | "turf") => {
-                            let Some((Some(id), val, _)) = self.resolve_native_ref(client, mob, raw) else { return };
-                            match scope {
-                                None if mask & InputType::ANYTHING.bits() != 0 => {
-                                    if !self.argument_type_matches(param, id) {
-                                        return;
-                                    }
-                                }
-                                Some(Scope::Unsupported) => {
-                                    if !self.argument_type_matches(param, id) {
-                                        return;
-                                    }
-                                    check_in_list = true;
-                                }
-                                _ => {
-                                    if !self.validate_entity_argument(param, client, mob, id) {
-                                        return;
-                                    }
-                                }
-                            }
-                            val
-                        }
-                        _ => return,
-                    };
-                    args.push((None, val));
+                let Some(native) = self.clients.get(&client).and_then(|c| c.native.as_ref()) else { return };
+                let Some(args) = raw_args.iter().zip(params).enumerate()
+                    .map(|(i, (raw, param))| {
+                        self.native_verb_argument(client, mob, param, verb.args[i].0, native.list_index(id, i), raw).map(|value| (None, value))
+                    })
+                    .collect::<Option<Vec<_>>>()
+                else {
+                    return;
+                };
+                if let Some(native) = self.clients.get_mut(&client).and_then(|c| c.native.as_mut()) {
+                    for (i, raw) in raw_args.iter().enumerate() {
+                        native.answers.spend(raw, native.list_index(id, i));
+                    }
                 }
+                let check_in_list = args.iter().zip(params).any(|((_, value), param)| must_be_listed(param, value));
                 if check_in_list {
                     let proc_name = verb.proc;
                     let verb_owner = verb.owner;
@@ -912,8 +825,13 @@ impl Vm {
             }
             Some(kind @ ("native_click" | "native_dblclick" | "native_mouse_down" | "native_mouse_up")) => {
                 if self.clients.get(&client).is_none_or(|c| c.native.is_none()) { return; }
-                let Some((obj_opt, object, _)) = self.resolve_native_ref(client, mob, &msg["target"]) else { return };
-                let Some((_, location, _)) = self.resolve_native_mouse_loc(client, mob, obj_opt, &msg["loc"]) else { return };
+                let target = self.resolve_native_ref(client, mob, &msg["target"]);
+                let location = target.as_ref().and_then(|(id, ..)| self.resolve_native_mouse_loc(client, mob, *id, &msg["loc"]));
+                if crate::byond_native::click_stats() {
+                    let refused = if target.is_none() { Some("target") } else if location.is_none() { Some("loc") } else { None };
+                    eprintln!("[native-click] {}", self.describe_native_click(client, mob, &msg, refused));
+                }
+                let (Some((obj_opt, object, _)), Some((_, location, _))) = (target, location) else { return };
                 let Some(control) = msg["control"].as_str() else { return };
                 let params = Self::resolve_native_params(&msg);
                 let proc_name = match kind {

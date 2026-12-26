@@ -20,6 +20,7 @@ pub(super) struct WireIds {
     serials: Vec<u16>,
     free: VecDeque<u32>,
     cooldown: VecDeque<(u64, u32)>,
+    pins: HashMap<u32, u32>,
     view_seq: u64,
 }
 
@@ -28,19 +29,7 @@ impl WireIds {
         let wire = match self.by_obj.get(&id) {
             Some(&wire) => wire,
             None => {
-                let recycled = self.free.pop_front().or_else(|| {
-                    (self.objs.len() > EMERGENCY_RECYCLE_LIMIT)
-                        .then(|| self.cooldown.pop_front().map(|(_, wire)| wire))
-                        .flatten()
-                });
-                let wire = match recycled {
-                    Some(wire) => {
-                        let serial = &mut self.serials[wire as usize];
-                        *serial = if *serial >= 0xfffe { 1 } else { *serial + 1 };
-                        wire
-                    }
-                    None => self.grow(),
-                };
+                let wire = self.fresh();
                 self.by_obj.insert(id, wire);
                 self.objs[wire as usize] = Some(id);
                 wire
@@ -48,6 +37,24 @@ impl WireIds {
         };
         self.used[wire as usize] = true;
         wire
+    }
+
+    /// The number an answer names `id` by. It goes to nothing else until `unpin`.
+    pub(super) fn pin(&mut self, id: ObjId) -> u32 {
+        let wire = self.get(id).unwrap_or_else(|| self.fresh());
+        *self.pins.entry(wire).or_default() += 1;
+        wire
+    }
+
+    pub(super) fn unpin(&mut self, wire: u32) {
+        let Some(pins) = self.pins.get_mut(&wire) else { return };
+        *pins -= 1;
+        if *pins == 0 {
+            self.pins.remove(&wire);
+            if self.obj(wire).is_none() {
+                self.cooldown.push_back((self.view_seq, wire));
+            }
+        }
     }
 
     pub(super) fn get(&self, id: ObjId) -> Option<u32> {
@@ -80,9 +87,27 @@ impl WireIds {
             if !std::mem::take(used) {
                 if let Some(id) = self.objs[wire].take() {
                     self.by_obj.remove(&id);
-                    self.cooldown.push_back((seq, wire as u32));
+                    if !self.pins.contains_key(&(wire as u32)) {
+                        self.cooldown.push_back((seq, wire as u32));
+                    }
                 }
             }
+        }
+    }
+
+    fn fresh(&mut self) -> u32 {
+        let recycled = self.free.pop_front().or_else(|| {
+            (self.objs.len() > EMERGENCY_RECYCLE_LIMIT)
+                .then(|| self.cooldown.pop_front().map(|(_, wire)| wire))
+                .flatten()
+        });
+        match recycled {
+            Some(wire) => {
+                let serial = &mut self.serials[wire as usize];
+                *serial = if *serial >= 0xfffe { 1 } else { *serial + 1 };
+                wire
+            }
+            None => self.grow(),
         }
     }
 

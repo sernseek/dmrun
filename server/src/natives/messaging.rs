@@ -203,6 +203,13 @@ impl Vm {
         if matches!(msg, Value::Null) {
             return;
         }
+        // A bare sound file plays, like sound(file).
+        if matches!(msg, Value::Resource(file) if crate::net::is_audio(std::path::Path::new(&**file))) {
+            if let Ok(sound) = self.native_sound(vec![(None, msg.clone())]) {
+                self.output(target, &sound);
+                return;
+            }
+        }
         let origin = crate::replay_visual::origin(target);
         let public = target.as_ref() == Some(self.world) || origin.is_some();
         if crate::replay_visual::recording() && !is_ui_directive && matches!(msg, Value::Text(_)) {
@@ -275,6 +282,7 @@ impl Vm {
                     .any(|c| self.clients.get(c).is_some_and(|cl| cl.native.is_some()));
                 if any_native {
                     let env_sym = self.intern("environment");
+                    let priority_sym = self.intern("priority");
                     let o = self.obj(*id).unwrap();
                     let num = |ks: Sym, default: f32| {
                         o.vars.get_sym(ks).and_then(|v| v.as_num()).unwrap_or(default)
@@ -289,6 +297,7 @@ impl Vm {
                         volume: num(sym::VOLUME, 100.0),
                         pan: num(sym::PAN, 0.0),
                         frequency: num(sym::FREQUENCY, 0.0),
+                        priority: num(priority_sym, 0.0) as u8,
                         status,
                         environment: env.clamp(-128.0, 127.0) as i8,
                         x: num(sym::X, 0.0),
@@ -1443,6 +1452,24 @@ mod browser_resource_tests {
             resp.into_reader().read_to_end(&mut body).unwrap();
             assert_eq!(body, expected);
         }
+    }
+
+    #[test]
+    fn a_bare_sound_file_plays_instead_of_printing_its_name() {
+        let root = tempfile::tempdir().unwrap();
+        for name in ["siren.ogg", "note.txt"] {
+            std::fs::write(root.path().join(name), b"OggS\x00siren").unwrap();
+        }
+        let (mut vm, client, rx) = sound_test_vm(root.path(), "/world\n    maxx = 1\n    maxy = 1\n");
+        let mut sent = |target: &Value, file: &str| -> serde_json::Value {
+            vm.output(target, &Value::cached_resource(file));
+            serde_json::from_str(&rx.try_recv().unwrap()).unwrap()
+        };
+        for target in [Value::Ref(client), Value::list(vec![Value::Ref(client)])] {
+            let cue = sent(&target, "siren.ogg");
+            assert_eq!((&cue["t"], &cue["file"], &cue["volume"]), (&"sound".into(), &"siren.ogg".into(), &100.0.into()));
+        }
+        assert_eq!(sent(&Value::Ref(client), "note.txt")["t"], "msg");
     }
 
     #[test]

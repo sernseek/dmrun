@@ -155,15 +155,27 @@ pub(crate) struct ClientCapabilities {
     pub mouse_move: bool,
     pub mouse_wheel: bool,
     pub hide_popup_menus: bool,
+    pub resources: ResourceLoading,
 }
 
-/// DreamDaemon resends the complete settings record when client.perspective
-/// or client.show_popup_menus changes. A camera binding alone does not move
+/// How client.preload_rsc was compiled. A later assignment only changes the package URL.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ResourceLoading {
+    OnDemand,
+    #[default]
+    Preload,
+    PreloadAll,
+}
+
+/// DreamDaemon resends the complete settings record when client.perspective,
+/// client.show_popup_menus or client.preload_rsc changes. A camera binding alone does not move
 /// DreamSeeker's sight origin.
-pub(crate) fn client_settings(resource_count: u32, perspective: u8, caps: ClientCapabilities) -> Vec<u8> {
+pub(crate) fn client_settings(resource_count: u32, perspective: u8, caps: ClientCapabilities, package_url: &str) -> Vec<u8> {
     // The native auth commands (.weblogin) reach the server only as raw command lines.
     let command = caps.command || crate::auth::get().is_some();
-    let mut policy = vec![u8::from(caps.click), u8::from(caps.dbl_click), 1, 1, 0, 1, 0, 0];
+    let on_demand = u8::from(caps.resources == ResourceLoading::OnDemand);
+    let preload_all = u8::from(caps.resources == ResourceLoading::PreloadAll);
+    let mut policy = vec![u8::from(caps.click), u8::from(caps.dbl_click), 1, 1, 0, 1, on_demand, preload_all];
     policy.extend(resource_count.to_le_bytes());
     policy.extend(caps.flags(command, perspective).to_le_bytes());
     if caps.extended_mouse() != 0 {
@@ -171,7 +183,8 @@ pub(crate) fn client_settings(resource_count: u32, perspective: u8, caps: Client
     }
     policy.extend(516u16.to_le_bytes());
     policy.extend(490u16.to_le_bytes());
-    policy.extend([0, 0, 0]);
+    policy.extend([0, 0]);
+    push_string(&mut policy, package_url);
     push_string(&mut policy, "Commands");
     policy.push(255);
     policy.extend(1689u32.to_le_bytes());
@@ -184,6 +197,8 @@ impl ClientCapabilities {
         [
             (self.click, 0x04),
             (self.dbl_click, 0x08),
+            (self.resources == ResourceLoading::OnDemand, 0x0800),
+            (self.resources == ResourceLoading::PreloadAll, 0x1000),
             (command, 0x4000),
             (self.mouse_up, 0x0020_0000),
             (self.mouse_down, 0x0040_0000),
@@ -205,7 +220,7 @@ impl ClientCapabilities {
 }
 
 fn send_initial<W: Write>(writer: &mut W, key: u32, resources: &Resources, caps: ClientCapabilities) -> io::Result<()> {
-    write_frame(writer, T_CLIENT_SETTINGS, &client_settings(resources.len(), 0, caps), key)?;
+    write_frame(writer, T_CLIENT_SETTINGS, &client_settings(resources.len(), 0, caps, ""), key)?;
     let mut name = Vec::new();
     name.extend_from_slice(&u32::MAX.to_le_bytes());
     push_string(&mut name, "");
@@ -863,7 +878,7 @@ fn native_session(mut stream: TcpStream, handshake: crate::net::admission::Hands
 
     let (out_tx, out_rx) = crate::net::NativeSender::socket_channel(Arc::new(stream.try_clone()?));
     let catalog = Arc::new(std::sync::Mutex::new(browser_resource::Catalog::new(resources.len())));
-    let mut browser_resources = browser_resource::Session::new(catalog.clone());
+    let mut browser_resources = browser_resource::Session::new(catalog.clone(), resources.clone());
     let reply_tx = out_tx.clone();
     let lists = Arc::new(std::sync::Mutex::new(ListOffers::default()));
     let reader_lists = lists.clone();
@@ -1286,14 +1301,14 @@ var/entered = 0
     #[test]
     fn client_settings_follow_the_sight_origin_in_all_four_perspectives() {
         // DD 516.1688 changed only byte 15, bit 3 for perspectives 1 and 3.
-        let body = client_settings(23, 0, ClientCapabilities::default());
+        let body = client_settings(23, 0, ClientCapabilities::default(), "");
         assert_eq!(body[8..12], 23u32.to_le_bytes());
         assert_eq!(body[15], 0);
         let mut eye = body.clone();
         eye[15] |= 8;
-        assert_eq!(client_settings(23, 1, ClientCapabilities::default()), eye);
-        assert_eq!(client_settings(23, 2, ClientCapabilities::default()), body);
-        assert_eq!(client_settings(23, 3, ClientCapabilities::default()), eye);
+        assert_eq!(client_settings(23, 1, ClientCapabilities::default(), ""), eye);
+        assert_eq!(client_settings(23, 2, ClientCapabilities::default(), ""), body);
+        assert_eq!(client_settings(23, 3, ClientCapabilities::default(), ""), eye);
     }
 
     #[test]
@@ -1323,9 +1338,11 @@ var/entered = 0
             (0, ClientCapabilities { mouse_over: true, mouse_move: true, ..none }, "0000010100010000010000000021008201000000"),
             (0, ClientCapabilities { mouse_wheel: true, ..none }, "0000010100010000010000000021008002000000"),
             (0, all, "0101010100010000010000000c61e08303000000"),
+            (0, ClientCapabilities { resources: ResourceLoading::OnDemand, ..none }, "00000101000101000100000000290000"),
+            (0, ClientCapabilities { resources: ResourceLoading::PreloadAll, ..none }, "00000101000100010100000000310000"),
             (1, all, "0101010100010000010000000c61e08b03000000"),
         ] {
-            assert_eq!(client_settings(1, perspective, caps), hex(&format!("{head}{tail}")), "{caps:?}");
+            assert_eq!(client_settings(1, perspective, caps, ""), hex(&format!("{head}{tail}")), "{caps:?}");
         }
     }
 

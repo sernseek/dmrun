@@ -29,12 +29,15 @@ export interface DeskApp {
   chooseLanguage(next: Locale): void;
   chooseTheme(next: ThemeMode): void;
   styleField(): HTMLElement;
+  create(preset?: string): void;
 }
 
 export interface DeskShell {
   readonly onMap: boolean;
   sync(): void;
-  page(): { host: HTMLElement; ctx: Partial<Context> } | null;
+  page(): { host: HTMLElement; ctx: Partial<Context>; view?: (ctx: Context) => void } | null;
+  /** False when the user wants to keep unsaved settings */
+  leave(): Promise<boolean>;
   close(): void;
 }
 
@@ -45,6 +48,8 @@ export interface MapTab {
   dirty: boolean;
   active: boolean;
   fixed: boolean;
+  /** Set for the map of the running game */
+  live?: "ok" | "warn" | "bad" | "lost";
 }
 
 export interface MapSide {
@@ -62,6 +67,8 @@ export interface MapSide {
   find(query: string): MenuItem[];
   commands(): MenuItem[];
   openMap(crop: Crop): void;
+  /** Width the map needs next to it for the game view */
+  beside(): number;
 }
 
 export interface DeskBridge {
@@ -70,6 +77,7 @@ export interface DeskBridge {
   readonly keys: KeyPreset;
   saveLayout(change: Partial<Layout>): void;
   resetLayout(): void;
+  fit(): void;
   attach(side: MapSide, signal: AbortSignal): void;
   maps(): MapTab[];
   changed(): void;

@@ -1,18 +1,22 @@
 import { el, form, input, t } from "../tools-host";
 import type { DeskBridge, MapSide, MapTab } from "../desk/app";
+import { deskIcon } from "../desk/buttons";
+import { dock } from "../desk/dock";
+import { filesPane } from "../desk/files";
 import { icon } from "../desk/icons";
 import { heldKey, type HeldKey, type KeyName, keyLabel, strongCommand } from "../desk/keys";
-import { clampSize, type LeftTab, type RightTab } from "../desk/layout";
+import { clampShare, clampSize, GAME_WIDTH, type LeftTab, type RightTab, splitGame } from "../desk/layout";
 import { type MenuItem, openMenu, openPanel, toggles } from "../desk/menu";
 import { sash } from "../desk/sash";
 import type { AtlasManager } from "./atlas";
-import { filesPane } from "./desk-files";
 import type { DeskInspector } from "./desk-inspector";
+import { DeskLive } from "./desk-live";
 import { problemsList, searchList } from "./desk-lists";
-import { deskIcon, deskThumb, drawDeskThumb, prefabSprite } from "./desk-look";
+import { deskThumb, drawDeskThumb, prefabSprite } from "./desk-look";
 import { objectMenu, objectTitle, topIndex } from "./desk-menu";
 import type { MappingHotbar } from "./hotbar";
 import { isPrefabLocked } from "./layers";
+import type { LiveSession } from "./live-session";
 import type { MapDocument, TileBlock } from "./map-doc";
 import type { LayerCategory, LayerFilterState, LintIssue, MapCamera, PrefabDto, ProjectIndexV2 } from "./project-types";
 import type { GlobalSearchModal } from "./search";
@@ -51,8 +55,10 @@ export interface EditorHandle {
   inspector: DeskInspector;
   hotbar: MappingHotbar;
   search: GlobalSearchModal;
+  live: LiveSession;
+  isOpen: (doc: MapDocument) => boolean;
   parts: Record<
-    "frame" | "workspace" | "viewport" | "connectBar" | "liveBar" | "banner" | "prefabs" | "live" | "splitSash" | "split" | "zSelect" |
+    "frame" | "workspace" | "viewport" | "connectBar" | "banner" | "prefabs" | "zSelect" |
       "undo" | "redo" | "save" | "goLive" | "rotate" | "mirrorH" | "mirrorV" | "pasteMode" | "smart" | "grid" | "areaTint" | "layers" | "multiZ",
     HTMLElement
   > & { minimap: HTMLCanvasElement; tools: Map<string, HTMLButtonElement> };
@@ -88,9 +94,11 @@ export interface EditorHandle {
     selectTile(x: number, y: number, index: number): void;
     loadPrefabs(): void;
     redraw(): void;
+    goLive(): void;
   };
 }
 export interface DeskView {
+  readonly live: DeskLive;
   sync(): void;
   busy(name: string): void;
   status(): void;
@@ -115,7 +123,12 @@ export function createDeskView(ed: EditorHandle): DeskView {
   const strong = () => desk.keys === "strongdmm";
   const key = (name: KeyName) => keyLabel(desk.keys, name);
 
-  const problems = problemsList(ed), hits = searchList(ed), files = filesPane(ed);
+  const problems = problemsList(ed), hits = searchList(ed), files = filesPane({
+    signal, shown: () => desk.layout.leftTab === "files", kinds: [
+      { route: "atelier/dmm/list", icon: "map", label: "dk_maps", open: (path) => act.openMap(path) },
+      { route: "atelier/dmi/tree", icon: "image", label: "dk_sprites", open: (path) => desk.openSprite(path) },
+    ],
+  });
   const brush = el("button", "dk-brush"), brushThumb = el("canvas", "dk-thumb"), brushName = el("span", "dk-cut");
   const pages = deskIcon("pages", ""), slotHint = el("kbd", "dk-slot-hint"), slots = el("div", "dk-slots", ed.hotbar.slotsEl);
   const options = el("div", "dk-options", parts.connectBar, parts.pasteMode);
@@ -125,8 +138,15 @@ export function createDeskView(ed: EditorHandle): DeskView {
   const loading = el("div", "dk-loading");
   loading.hidden = true;
   const center = el(
-    "div", "dk-center", mapBar, parts.liveBar, parts.banner, el("div", "dk-map", toolColumn, parts.viewport, loading),
+    "div", "dk-center", mapBar, parts.banner, el("div", "dk-map", toolColumn, parts.viewport, loading),
   );
+  const live = new DeskLive(ed, () => showInspector("live")), game = live.game.root;
+  const gameSashes = (["column", "row"] as const).map((kind) => sash(
+    kind, () => kind === "row" ? game.offsetHeight : game.offsetWidth,
+    (value) => desk.saveLayout({ gameShare: clampShare(value / (kind === "row" ? stage.clientHeight : stage.clientWidth)) }),
+    () => live.showGameView(false), -1,
+  ));
+  const stage = el("div", "dk-stage", center, ...gameSashes, game);
   const minimapNote = el("span", "dk-count"), minimapHead = el("button", "dk-sec-head");
   const minimapBox = el("div", "dk-minimap", parts.minimap);
   const overviewSash = sash("row", () => desk.layout.overview, (value) => {
@@ -138,11 +158,11 @@ export function createDeskView(ed: EditorHandle): DeskView {
     { id: "types", icon: "tree", label: "dk_types", body: ed.tree.root },
     { id: "prefabs", icon: "blocks", label: "dk_prefabs", body: parts.prefabs, show: act.loadPrefabs },
     { id: "files", icon: "folder", label: "dk_files", body: files.root, show: files.refresh },
-  ], [overviewSash, overview]);
+  ], (leftTab) => chooseTab({ leftTab }), () => setOpen("left", false), [overviewSash, overview]);
   const right = dock<RightTab>("right", [
     { id: "inspector", icon: "sliders", label: "dk_inspector", body: ed.inspector.root },
-    { id: "live", icon: "pulse", label: "dk_live", body: parts.live },
-  ], []);
+    { id: "live", icon: "pulse", label: "dk_live", body: live.panel.root },
+  ], (rightTab) => chooseTab({ rightTab }), () => setOpen("right", false));
   const width = (side: "left" | "right") => (side === "left" ? left : right).root.getBoundingClientRect().width;
   const sideSash = (side: "left" | "right") => sash(
     "column", () => width(side), (value) => desk.saveLayout({ [side]: clampSize(side, value) }),
@@ -178,7 +198,7 @@ export function createDeskView(ed: EditorHandle): DeskView {
       if (id === "problems" && !ed.state().lintDone && !ed.state().lintBusy) act.runLint();
     },
     top: {
-      live: el("div", "dk-row", parts.goLive),
+      live: live.top,
       history: el("div", "dk-row", parts.undo, parts.redo),
       save: el("div", "dk-row dk-save", parts.save, saveMore),
     },
@@ -193,9 +213,10 @@ export function createDeskView(ed: EditorHandle): DeskView {
     })),
     commands,
     openMap: (crop) => act.openMap(crop.path, crop.width ? crop : undefined),
+    beside: () => live.game.shown ? GAME_WIDTH : 0,
   };
 
-  parts.workspace.replaceChildren(left.root, leftSash, center, parts.splitSash, parts.split, rightSash, right.root);
+  parts.workspace.replaceChildren(left.root, leftSash, stage, rightSash, right.root);
   parts.frame.classList.add("dk-frame");
   parts.frame.replaceChildren(parts.workspace);
   buildTools();
@@ -205,6 +226,8 @@ export function createDeskView(ed: EditorHandle): DeskView {
   window.addEventListener("dmrun-desk-layout", applyDocks, { signal });
   const sizes = new ResizeObserver(sizeMinimap);
   sizes.observe(minimapBox);
+  const stageSize = new ResizeObserver(sizeGame);
+  stageSize.observe(stage);
   let brushFrame = 0;
   const unwatch = ed.atlas.watch(() => {
     brushFrame ||= requestAnimationFrame(() => {
@@ -215,10 +238,11 @@ export function createDeskView(ed: EditorHandle): DeskView {
   signal.addEventListener("abort", () => {
     unwatch();
     sizes.disconnect();
+    stageSize.disconnect();
     cancelAnimationFrame(brushFrame);
   }, { once: true });
   return {
-    sync, status: drawStatus, relabel, showInspector, keydown, keyup, release,
+    live, sync, status: drawStatus, relabel, showInspector, keydown, keyup, release,
     problems() {
       problems.refresh();
       desk.changed();
@@ -241,40 +265,9 @@ export function createDeskView(ed: EditorHandle): DeskView {
     get strong() { return strong(); },
   };
 
-  function dock<T extends LeftTab | RightTab>(
-    which: "left" | "right",
-    tabs: { id: T; icon: string; label: string; body: HTMLElement; show?: () => void }[],
-    extra: HTMLElement[],
-  ) {
-    const head = el("div", "dk-dock-tabs"), rail = el("div", "dk-rail");
-    const root = el("aside", `dk-dock dk-dock-${which}`, head, ...tabs.map((tab) => tab.body), ...extra, rail);
-    head.setAttribute("role", "tablist");
-    const choose = (id: T) => {
-      desk.saveLayout(which === "left" ? { leftTab: id as LeftTab, leftOpen: true } : { rightTab: id as RightTab, rightOpen: true });
-      applyDocks();
-    };
-    return {
-      root,
-      choose,
-      draw(tabId: T, open: boolean) {
-        root.classList.toggle("dk-folded", !open);
-        head.replaceChildren(...tabs.map((tab) => {
-          const button = el("button", "dk-dock-tab", icon(tab.icon, 14), el("span", "dk-cut", t(tab.label)));
-          button.type = "button";
-          button.setAttribute("role", "tab");
-          button.setAttribute("aria-selected", String(tab.id === tabId));
-          button.onclick = () => choose(tab.id);
-          return button;
-        }), el("span", "dk-gap"), deskIcon(which === "left" ? "dock" : "dockRight", t("dk_foldPanel"), () => setOpen(which, false), 14));
-        rail.replaceChildren(...tabs.map((tab) => deskIcon(tab.icon, t(tab.label), () => choose(tab.id))));
-        for (const tab of tabs) {
-          const hide = !open || tab.id !== tabId;
-          if (tab.body.hidden && !hide) tab.show?.();
-          tab.body.hidden = hide;
-        }
-        for (const item of extra) item.hidden = !open;
-      },
-    };
+  function chooseTab(change: { leftTab: LeftTab } | { rightTab: RightTab }) {
+    desk.saveLayout({ ...change, ["leftTab" in change ? "leftOpen" : "rightOpen"]: true });
+    applyDocks();
   }
 
   function applyDocks() {
@@ -286,6 +279,7 @@ export function createDeskView(ed: EditorHandle): DeskView {
     overviewSash.hidden = !leftOpen || !overviewOpen;
     minimapBox.hidden = !overviewOpen;
     minimapHead.setAttribute("aria-expanded", String(overviewOpen));
+    sizeGame();
     minimapHead.replaceChildren(icon(overviewOpen ? "down" : "right", 12), el("b", "", t("dk_overview")), minimapNote);
     act.redraw();
   }
@@ -307,7 +301,15 @@ export function createDeskView(ed: EditorHandle): DeskView {
   }
 
   function showInspector(tab: RightTab) {
-    right.choose(tab);
+    chooseTab({ rightTab: tab });
+  }
+
+  function sizeGame() {
+    if (!stage.clientWidth) return;
+    const { stacked, size } = splitGame(stage.clientWidth, stage.clientHeight, desk.layout.gameShare);
+    stage.classList.toggle("is-stacked", stacked);
+    stage.classList.toggle("has-game", live.game.shown);
+    game.style.flexBasis = `${size}px`;
   }
 
   function sizeMinimap() {
@@ -350,8 +352,7 @@ export function createDeskView(ed: EditorHandle): DeskView {
     title(full, t("dk_mapOnly"));
     title(saveMore, t("dk_saveOptions"));
     title(parts.zSelect, t("dk_level"), key("level"));
-    const live = parts.goLive.querySelector("span");
-    if (live) live.textContent = t("dk_goLive");
+    live.relabel();
     slotHint.textContent = key("slot");
     slotHint.hidden = !key("slot");
     ed.tree.refreshLocale();
@@ -396,9 +397,10 @@ export function createDeskView(ed: EditorHandle): DeskView {
     const { sheetsLoaded, spritesCached } = ed.atlas.getStats();
     area.title = zone?.path ?? "";
     zoom.title = `${t("dk_zoomReset")}, ${sheetsLoaded} DMI, ${spritesCached} spr`;
-    const changed = doc.totalChangedTiles;
+    const changed = doc.totalChangedTiles, missing = live.missingTiles;
     set(note, [
       changed ? t("dk_tilesChanged", { n: changed }) : "",
+      missing ? t("lv_unpushed", { n: missing }) : "",
       draftFailed ? t("dk_draftFailed") : "",
       doc.isLiveSnapshot ? t("dk_snapshot") : readonly ? t("dk_readonly") : "",
     ].filter(Boolean).join(", "));

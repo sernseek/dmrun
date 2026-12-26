@@ -259,7 +259,7 @@ pub enum StatValue {
     Atom {
         kind: u8,
         id: u32,
-        dir: u16,
+        serial: u16,
         app_id: u32,
     },
 }
@@ -296,13 +296,13 @@ pub fn encode_statpanels(tabs: &[String], active_tab: u16, rows: &[StatRow]) -> 
             StatValue::Atom {
                 kind,
                 id,
-                dir,
+                serial,
                 app_id,
             } => {
                 out.push(*kind);
                 out.extend_from_slice(&id.to_le_bytes());
                 if matches!(*kind, 2 | 3) {
-                    out.extend_from_slice(&dir.to_le_bytes());
+                    out.extend_from_slice(&serial.to_le_bytes());
                 }
                 out.extend_from_slice(&app_id.to_le_bytes());
             }
@@ -338,7 +338,7 @@ fn read_stat_value(body: &mut &[u8]) -> Option<StatValue> {
         kind @ 1..=4 => StatValue::Atom {
             kind,
             id: read_u32(body)?,
-            dir: if matches!(kind, 2 | 3) { read_u16(body)? } else { 0 },
+            serial: if matches!(kind, 2 | 3) { read_u16(body)? } else { 0 },
             app_id: read_u32(body)?,
         },
         _ => return None,
@@ -463,13 +463,13 @@ pub enum FlickTarget {
         atom_kind: u8,
         atom_id: u32,
         icon_slot: u32,
-        dir: u16,
+        serial: u16,
     },
     Icon {
         icon_slot: u32,
         atom_kind: u8,
         atom_id: u32,
-        dir: u16,
+        serial: u16,
     },
 }
 
@@ -481,26 +481,26 @@ pub fn encode_flick(flick: &FlickTarget) -> Vec<u8> {
             atom_kind,
             atom_id,
             icon_slot,
-            dir,
+            serial,
         } => {
             out.push(0x00);
             push_str(&mut out, state);
             out.push(*atom_kind);
             out.extend_from_slice(&atom_id.to_le_bytes());
             out.extend_from_slice(&icon_slot.to_le_bytes());
-            out.extend_from_slice(&dir.to_le_bytes());
+            out.extend_from_slice(&serial.to_le_bytes());
         }
         FlickTarget::Icon {
             icon_slot,
             atom_kind,
             atom_id,
-            dir,
+            serial,
         } => {
             out.push(0x01);
             out.extend_from_slice(&icon_slot.to_le_bytes());
             out.push(*atom_kind);
             out.extend_from_slice(&atom_id.to_le_bytes());
-            out.extend_from_slice(&dir.to_le_bytes());
+            out.extend_from_slice(&serial.to_le_bytes());
         }
     }
     out
@@ -514,25 +514,25 @@ pub fn decode_flick(mut body: &[u8]) -> Option<FlickTarget> {
             let atom_kind = read_u8(&mut body)?;
             let atom_id = read_u32(&mut body)?;
             let icon_slot = read_u32(&mut body)?;
-            let dir = read_u16(&mut body)?;
+            let serial = read_u16(&mut body)?;
             FlickTarget::State {
                 state,
                 atom_kind,
                 atom_id,
                 icon_slot,
-                dir,
+                serial,
             }
         }
         1 => {
             let icon_slot = read_u32(&mut body)?;
             let atom_kind = read_u8(&mut body)?;
             let atom_id = read_u32(&mut body)?;
-            let dir = read_u16(&mut body)?;
+            let serial = read_u16(&mut body)?;
             FlickTarget::Icon {
                 icon_slot,
                 atom_kind,
                 atom_id,
-                dir,
+                serial,
             }
         }
         _ => return None,
@@ -551,7 +551,7 @@ pub fn decode_flick(mut body: &[u8]) -> Option<FlickTarget> {
 /// Layout verified against DreamDaemon 516.1689 captures:
 /// - `[app_id: u32 LE]` (interned appearance ID from `kind = 38`)
 /// - `[start_x: u16 LE][start_y: u16 LE]` (0-based turf coordinates)
-/// - `[start_kind: u8]` (`0` = turf/none, `1` = mob, `2` = obj; if nonzero, followed by `[atom_id: u32 LE]`)
+/// - `[end_kind: u8]` (`0` = turf/none, `1` = mob, `2` = obj; if nonzero, followed by `[atom_id: u32 LE]`)
 /// - `[end_x: u16 LE][end_y: u16 LE]` (0-based turf coordinates)
 /// - `[0u32 LE]` (4 zero trailer bytes)
 /// - `[start_turf_ref: u32 LE]` (`(1 << 24) | ((sy - 1) * maxx + (sx - 1))`)
@@ -560,18 +560,18 @@ pub struct MissilePacket {
     pub app_id: u32,
     pub start_x: u16,
     pub start_y: u16,
-    pub start_atom: Option<(u8, u32)>,
+    pub end_atom: Option<(u8, u32)>,
     pub end_x: u16,
     pub end_y: u16,
     pub start_turf_ref: u32,
 }
 
 pub fn encode_missile(pkt: &MissilePacket) -> Vec<u8> {
-    let mut out = Vec::with_capacity(if pkt.start_atom.is_some() { 25 } else { 21 });
+    let mut out = Vec::with_capacity(if pkt.end_atom.is_some() { 25 } else { 21 });
     out.extend_from_slice(&pkt.app_id.to_le_bytes());
     out.extend_from_slice(&pkt.start_x.to_le_bytes());
     out.extend_from_slice(&pkt.start_y.to_le_bytes());
-    match pkt.start_atom {
+    match pkt.end_atom {
         Some((kind, id)) if kind != 0 => {
             out.push(kind);
             out.extend_from_slice(&id.to_le_bytes());
@@ -590,8 +590,7 @@ pub fn decode_missile(mut body: &[u8]) -> Option<MissilePacket> {
     let app_id = read_u32(&mut body)?;
     let start_x = read_u16(&mut body)?;
     let start_y = read_u16(&mut body)?;
-    let start_kind = read_u8(&mut body)?;
-    let start_atom = match start_kind {
+    let end_atom = match read_u8(&mut body)? {
         0 => None,
         kind @ (1 | 2) => Some((kind, read_u32(&mut body)?)),
         _ => return None,
@@ -610,7 +609,7 @@ pub fn decode_missile(mut body: &[u8]) -> Option<MissilePacket> {
         app_id,
         start_x,
         start_y,
-        start_atom,
+        end_atom,
         end_x,
         end_y,
         start_turf_ref,
@@ -683,7 +682,7 @@ pub struct AnimateSlice {
 pub struct AnimatePacket {
     pub atom_kind: u8,
     pub atom_id: u32,
-    pub dir: u16,
+    pub serial: u16,
     pub elapsed_ds: f32,
     pub active: u8,
     pub steps: Vec<AnimateStep>,
@@ -694,7 +693,7 @@ pub fn encode_animate(pkt: &AnimatePacket) -> Vec<u8> {
     let mut out = Vec::with_capacity(14 + pkt.steps.len() * 28);
     out.push(pkt.atom_kind);
     out.extend_from_slice(&pkt.atom_id.to_le_bytes());
-    out.extend_from_slice(&pkt.dir.to_le_bytes());
+    out.extend_from_slice(&pkt.serial.to_le_bytes());
     out.extend_from_slice(&pkt.elapsed_ds.to_le_bytes());
     out.push(pkt.active);
     let count = pkt.steps.len() as u16 + u16::from(pkt.slice.is_some());
@@ -744,7 +743,7 @@ enum LinkLayout {
 fn decode_animate_layout(mut body: &[u8], layout: LinkLayout) -> Option<AnimatePacket> {
     let atom_kind = read_u8(&mut body)?;
     let atom_id = read_u32(&mut body)?;
-    let dir = read_u16(&mut body)?;
+    let serial = read_u16(&mut body)?;
     let elapsed_ds = read_f32(&mut body)?;
     let active = read_u8(&mut body)?;
     let count = read_u16(&mut body)? as usize;
@@ -810,7 +809,7 @@ fn decode_animate_layout(mut body: &[u8], layout: LinkLayout) -> Option<AnimateP
     Some(AnimatePacket {
         atom_kind,
         atom_id,
-        dir,
+        serial,
         elapsed_ds,
         active,
         steps,
@@ -966,7 +965,7 @@ mod tests {
                     StatRow { label: "Name:".into(), value: StatValue::Text("Hero".into()), index: 1 },
                     StatRow {
                         label: String::new(),
-                        value: StatValue::Atom { kind: 2, id: 0, dir: 2, app_id: 6 },
+                        value: StatValue::Atom { kind: 2, id: 0, serial: 2, app_id: 6 },
                         index: 2,
                     },
                 ],
@@ -1005,7 +1004,7 @@ mod tests {
                 atom_kind: 2,
                 atom_id: 0,
                 icon_slot: 0,
-                dir: 2,
+                serial: 2,
             }
         );
         assert_eq!(encode_flick(&f47), w47);
@@ -1018,7 +1017,7 @@ mod tests {
                 icon_slot: 0,
                 atom_kind: 2,
                 atom_id: 0,
-                dir: 2,
+                serial: 2,
             }
         );
         assert_eq!(encode_flick(&f53), w53);
@@ -1082,6 +1081,41 @@ mod tests {
         }
     }
 
+    // DreamDaemon 516.1689: ids 0 to 4 on their fourth use, facing north, west, east and south.
+    #[test]
+    fn stock_animations_flicks_and_stat_rows_name_a_target_by_serial() {
+        for (raw, target) in [
+            ("0301000000220000000000010200380000003f0000000000a040ffffffff00001000000000003f000000380000000000a0400100000000000000", (3, 1, 34)),
+            ("0302000000200000000000010200360000003d0000000000a040ffffffff00000e00000000003d000000360000000000a0400100000000002323", (3, 2, 32)),
+            ("02020000001d0000000000010200330000003a0000000000a040ffffffff00000b00000000003a000000330000000000a040010000000000a086", (2, 2, 29)),
+            ("03040000001c000000000001020031000000390000000000a040ffffffff00000a000000000039000000310000000000a0400100000000006522", (3, 4, 28)),
+            ("0304000000090000000000010000", (3, 4, 9)),
+        ] {
+            let p = decode_animate(&hex(raw)).unwrap();
+            assert_eq!((p.atom_kind, p.atom_id, p.serial), target);
+        }
+
+        let state = |atom_kind, atom_id, serial| FlickTarget::State { state: "badge".into(), atom_kind, atom_id, icon_slot: 0, serial };
+        for (raw, flick) in [
+            ("006261646765000001000000000000002200", state(0, 1, 34)),
+            ("006261646765000201000000000000001f00", state(2, 1, 31)),
+            ("010000000000040000000900", FlickTarget::Icon { icon_slot: 0, atom_kind: 0, atom_id: 4, serial: 9 }),
+        ] {
+            assert_eq!(encode_flick(&flick), hex(raw));
+            assert_eq!(decode_flick(&hex(raw)), Some(flick));
+        }
+
+        let rows = [(2, 3, 27, 42), (3, 4, 28, 49), (2, 2, 29, 51), (3, 3, 30, 52), (2, 1, 31, 53), (3, 2, 32, 54), (2, 0, 33, 55), (3, 1, 34, 56)];
+        let rows: Vec<_> = rows.into_iter().zip(0..).map(|((kind, id, serial, app_id), index)| StatRow {
+            label: "row".into(), value: StatValue::Atom { kind, id, serial, app_id }, index,
+        }).collect();
+        assert_eq!(encode_statpanels(&[String::new()], 0, &rows), hex(concat!(
+            "060101000000000800726f770002030000001b002a0000000000726f770003040000001c00310000000100",
+            "726f770002020000001d00330000000200726f770003030000001e00340000000300726f770002010000001f00350000000400",
+            "726f770003020000002000360000000500726f770002000000002100370000000600726f7700030100000022003800000007000000"
+        )));
+    }
+
     #[test]
     fn missile_matches_stock_516_1689_captures() {
         // Turf-to-turf (2,3,1) -> (6,5,1) on 8x8 map (turf #17 => 0x01000011).
@@ -1093,7 +1127,7 @@ mod tests {
                 app_id: 5,
                 start_x: 1,
                 start_y: 2,
-                start_atom: None,
+                end_atom: None,
                 end_x: 5,
                 end_y: 4,
                 start_turf_ref: 0x0100_0011,
@@ -1101,7 +1135,7 @@ mod tests {
         );
         assert_eq!(encode_missile(&turf_pkt), turf_wire);
 
-        // Obj-to-obj A(2,2,1) id=1 -> B(5,6,1) on 8x8 map (turf #9 => 0x01000009).
+        // Obj-to-obj A(2,2,1) -> B(5,6,1) id=1 on 8x8 map (turf #9 => 0x01000009).
         let obj_wire = hex("05000000010001000201000000040005000000000009000001");
         let obj_pkt = decode_missile(&obj_wire).unwrap();
         assert_eq!(
@@ -1110,13 +1144,21 @@ mod tests {
                 app_id: 5,
                 start_x: 1,
                 start_y: 1,
-                start_atom: Some((2, 1)),
+                end_atom: Some((2, 1)),
                 end_x: 4,
                 end_y: 5,
                 start_turf_ref: 0x0100_0009,
             }
         );
         assert_eq!(encode_missile(&obj_pkt), obj_wire);
+
+        // Obj (18,23,1) -> mob 3 at (19,19,1), then mob (18,19,1) -> obj 2 at (19,23,1).
+        for (raw, target) in [
+            ("400000001100160001030000001200120000000000f1060001", (1, 3)),
+            ("400000001100120002020000001200160000000000b1050001", (2, 2)),
+        ] {
+            assert_eq!(decode_missile(&hex(raw)).unwrap().end_atom, Some(target));
+        }
         assert!(decode_missile(&turf_wire[..turf_wire.len() - 1]).is_none());
     }
 

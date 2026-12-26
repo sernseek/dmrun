@@ -1656,15 +1656,15 @@ impl Vm {
                     ) else {
                         continue;
                     };
-                    let start_atom = nv
-                        .movable_stat_info(spec.start_id)
-                        .map(|(kind, id, _, _)| (kind, id));
+                    let end_atom = nv
+                        .movable_stat_info(spec.end_id)
+                        .map(|(kind, id, _, _)| (if kind == 3 { 1 } else { 2 }, id));
                     let turf_idx = u32::from(sy) * (self.maxx.max(1) as u32) + u32::from(sx);
                     let pkt = crate::byond_media::MissilePacket {
                         app_id,
                         start_x: sx,
                         start_y: sy,
-                        start_atom,
+                        end_atom,
                         end_x: ex,
                         end_y: ey,
                         start_turf_ref: (1u32 << 24) | (turf_idx & 0x00ff_ffff),
@@ -3108,11 +3108,13 @@ impl Vm {
         }
     }
 
-    /// Tiles the view slides past its radius while the client's pixel offset moves it.
-    pub(super) fn client_view_shift(&self, client: ObjId) -> [u16; 2] {
-        let view_now = self.caches.view_time.unwrap_or(self.time);
-        let (min_dx, max_dx, min_dy, max_dy) = self.client_eye_tile_shift(client, self.world_icon_size(), view_now);
-        [min_dx.abs().max(max_dx.abs()) as u16, min_dy.abs().max(max_dy.abs()) as u16]
+    /// Tiles the client's pixel offset uncovers to the left, bottom, right and top.
+    pub(super) fn client_pixel_reach(&self, client: ObjId) -> [u16; 4] {
+        let (width, height) = self.world_icon_size();
+        let (min_x, max_x, min_y, max_y) = self.client_eye_pixel_range(client, self.caches.view_time.unwrap_or(self.time));
+        [(-min_x, width), (-min_y, height), (max_x, width), (max_y, height)].map(|(pixels, icon)| {
+            (pixels / f32::from(icon.max(1))).ceil().clamp(0.0, MAX_EYE_PIXEL_TILE_SHIFT as f32) as u16
+        })
     }
 
     pub(super) fn client_map(&self, client: ObjId) -> Option<ClientMap> {
@@ -4185,8 +4187,9 @@ impl Vm {
         (json.len() <= MAX_CLIENT_ANIM_BYTES).then_some(json)
     }
 
-    pub(super) fn client_eye_tile_shift(&self, client: ObjId, icon_size: (u16, u16), now: f32) -> (i32, i32, i32, i32) {
-        let Some(c) = self.obj(client) else { return (0, 0, 0, 0) };
+    /// Lowest and highest x, then y, of the client's pixel offset while its animations run.
+    fn client_eye_pixel_range(&self, client: ObjId, now: f32) -> (f32, f32, f32, f32) {
+        let Some(c) = self.obj(client) else { return (0.0, 0.0, 0.0, 0.0) };
         let num = |k: Sym| c.vars.get_sym(k).and_then(Value::as_num).filter(|n| n.is_finite()).unwrap_or(0.0);
         let (mut x_min, mut x_max) = { let v = num(sym::PIXEL_X); (v, v) };
         let (mut w_min, mut w_max) = { let v = num(sym::PIXEL_W); (v, v) };
@@ -4214,10 +4217,11 @@ impl Vm {
                 }
             }
         }
-        let total_min_x = (x_min + w_min).min(0.0);
-        let total_max_x = (x_max + w_max).max(0.0);
-        let total_min_y = (y_min + z_min).min(0.0);
-        let total_max_y = (y_max + z_max).max(0.0);
+        ((x_min + w_min).min(0.0), (x_max + w_max).max(0.0), (y_min + z_min).min(0.0), (y_max + z_max).max(0.0))
+    }
+
+    pub(super) fn client_eye_tile_shift(&self, client: ObjId, icon_size: (u16, u16), now: f32) -> (i32, i32, i32, i32) {
+        let (total_min_x, total_max_x, total_min_y, total_max_y) = self.client_eye_pixel_range(client, now);
         if total_min_x == 0.0 && total_max_x == 0.0 && total_min_y == 0.0 && total_max_y == 0.0 {
             return (0, 0, 0, 0);
         }

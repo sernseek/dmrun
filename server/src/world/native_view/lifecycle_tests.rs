@@ -6,7 +6,7 @@ use crate::net::{Login, WsOut, WsPayload};
 use serde_json::json;
 use std::sync::mpsc::{channel, Receiver};
 
-fn view(vm: &mut Vm, client: ObjId, rx: &Receiver<WsPayload>) -> Vec<(u16, Vec<u8>)> {
+pub(super) fn view(vm: &mut Vm, client: ObjId, rx: &Receiver<WsPayload>) -> Vec<(u16, Vec<u8>)> {
     vm.send_native_view(client, &mut HashMap::default());
     rx.try_iter()
         .filter_map(|msg| match msg {
@@ -15,7 +15,7 @@ fn view(vm: &mut Vm, client: ObjId, rx: &Receiver<WsPayload>) -> Vec<(u16, Vec<u
         })
         .collect()
 }
-fn connect(vm: &mut Vm, key: &str) -> (ObjId, Receiver<WsPayload>) {
+pub(super) fn connect(vm: &mut Vm, key: &str) -> (ObjId, Receiver<WsPayload>) {
     let (tx, rx) = channel();
     let client = vm.connect(
         &Login {
@@ -30,7 +30,7 @@ fn connect(vm: &mut Vm, key: &str) -> (ObjId, Receiver<WsPayload>) {
     );
     (client, rx)
 }
-fn create(vm: &mut Vm, path: &str) -> ObjId {
+pub(super) fn create(vm: &mut Vm, path: &str) -> ObjId {
     vm.create(vm.tree.find(path).unwrap().index(), Vec::new(), Value::Null)
         .unwrap()
 }
@@ -64,7 +64,7 @@ fn room() -> (tempfile::TempDir, Vm) {
 "#,
     )
 }
-fn packets(frames: &[(u16, Vec<u8>)]) -> Vec<AnimatePacket> {
+pub(super) fn packets(frames: &[(u16, Vec<u8>)]) -> Vec<AnimatePacket> {
     frames
         .iter()
         .filter(|(t, _)| *t == ANIMATE)
@@ -219,6 +219,87 @@ fn a_reused_wire_id_comes_with_a_new_serial() {
     let frames = view(&mut vm, client, &rx);
     assert_eq!(wire(&vm, client, second), reused);
     assert!(section(&frames, T_OBJ_POSITION, 1).iter().any(|r| (r.0, r.1) == (reused, 2)));
+}
+
+// DreamSeeker deletes an object named with a serial other than the one it was placed with.
+#[test]
+fn messages_about_a_movable_carry_its_serial_whichever_way_it_faces() {
+    use crate::byond_media::{decode_flick, FlickTarget, FLICK};
+    let (_root, mut vm) = room();
+    let (client, rx) = connect(&mut vm, "owner");
+    let mob = vm.client_mob(client).unwrap();
+    let near = *vm.grid.get(&(3, 1, 1)).unwrap();
+    let alt = *vm.grid.get(&(4, 1, 1)).unwrap();
+    let old = create(&mut vm, "/obj/token");
+    vm.relocate(old, Some(near));
+    view(&mut vm, client, &rx);
+    let reused = wire(&vm, client, old);
+    vm.relocate(old, None);
+    for step in 0..=wire_ids::COOLDOWN_VIEWS + 1 {
+        vm.relocate(mob, Some(if step % 2 == 0 { near } else { alt }));
+        view(&mut vm, client, &rx);
+    }
+    let token = create(&mut vm, "/obj/token");
+    vm.relocate(token, Some(near));
+    view(&mut vm, client, &rx);
+    assert_eq!(wire(&vm, client, token), reused);
+
+    let expected = [(token, 2, reused, 2), (mob, 3, wire(&vm, client, mob), 1)];
+    for dir in [2., 4., 8., 1.] {
+        for (id, kind, reference, serial) in expected {
+            vm.set_var(&Value::Ref(id), "dir", Value::Num(dir)).unwrap();
+            vm.ext.animations.insert(id, vec![pulse(vm.time)]);
+            vm.set_var(&Value::Ref(id), "name", Value::str("moving")).unwrap();
+            let started = packets(&view(&mut vm, client, &rx));
+            assert_eq!(started.iter().map(|p| (p.atom_kind, p.atom_id, p.serial)).collect::<Vec<_>>(), [(kind, reference, serial)]);
+            vm.ext.animations.remove(&id);
+            vm.set_var(&Value::Ref(id), "name", Value::str("still")).unwrap();
+            let cleared = packets(&view(&mut vm, client, &rx));
+            assert_eq!(cleared.iter().map(|p| (p.atom_kind, p.atom_id, p.serial, p.steps.len())).collect::<Vec<_>>(), [(kind, reference, serial, 0)]);
+
+            let mut frame = Frame::new(Value::Null, Value::Null);
+            vm.call_global_pub(&mut frame, "flick", vec![(None, Value::str("body")), (None, Value::Ref(id))]).unwrap();
+            vm.tick();
+            let flick = rx.try_iter().find_map(|p| match p {
+                WsPayload::Native(FLICK, body) => decode_flick(&body),
+                _ => None,
+            });
+            let FlickTarget::State { atom_kind, atom_id, serial: sent, .. } = flick.unwrap() else { panic!() };
+            assert_eq!((atom_kind, atom_id, sent), (if kind == 3 { 0 } else { 2 }, reference, serial));
+            let native = vm.clients[&client].native.as_ref().unwrap();
+            let (stat_kind, stat_id, stat_serial, _) = native.movable_stat_info(id).unwrap();
+            assert_eq!((stat_kind, stat_id, stat_serial), (kind, reference, serial));
+        }
+    }
+}
+
+// DreamDaemon sends no type 240 for what it just removed, and a clear would bring back an empty object.
+#[test]
+fn an_animated_movable_that_leaves_is_only_removed() {
+    let (_root, mut vm) = room();
+    let (client, rx) = connect(&mut vm, "owner");
+    let near = *vm.grid.get(&(3, 1, 1)).unwrap();
+    let far = *vm.grid.get(&(25, 1, 1)).unwrap();
+    let token = create(&mut vm, "/obj/token");
+    vm.relocate(token, Some(near));
+    vm.ext.animations.insert(token, vec![pulse(vm.time)]);
+    assert_eq!(packets(&view(&mut vm, client, &rx)).len(), 1);
+    let reference = wire(&vm, client, token);
+    vm.relocate(token, Some(far));
+    let left = view(&mut vm, client, &rx);
+    assert_eq!(section(&left, T_OBJ_POSITION, 0), [(reference, 1, vec![])]);
+    assert!(packets(&left).is_empty());
+    vm.relocate(token, Some(near));
+    assert_eq!(packets(&view(&mut vm, client, &rx)).len(), 1);
+}
+
+fn pulse(start: f32) -> AnimTrack {
+    AnimTrack {
+        parallel: false,
+        start,
+        loops: -1,
+        steps: vec![AnimStep { time: 5., easing: 0, vars: vec![("y", json!(0), json!(8))] }],
+    }
 }
 
 #[test]
@@ -562,7 +643,7 @@ fn generated_flick_is_announced_in_each_recipients_slot_space() {
                     icon_slot: slot,
                     atom_kind: 2,
                     atom_id: 50,
-                    dir: 2,
+                    serial: 2,
                 }),
             );
         }
@@ -581,7 +662,7 @@ fn generated_flick_is_announced_in_each_recipients_slot_space() {
                     icon_slot: first,
                     atom_kind: 2,
                     atom_id: 50,
-                    dir: 2
+                    serial: 2
                 })
             );
         }
@@ -1157,7 +1238,7 @@ fn native_flick_uses_compact_wire_ids_for_movables_and_skips_turfs_and_areas() {
     ));
     assert!(matches!(
         &movable_flicks[1],
-        FlickTarget::State { state, atom_kind: 1, atom_id, .. }
+        FlickTarget::State { state, atom_kind: 0, atom_id, .. }
             if state == "body" && *atom_id == mob_wire
     ));
 }
@@ -1411,7 +1492,7 @@ fn native_statpanels_and_missile_emit_compact_wire_ids() {
     assert!(mob_wire < 16 && token_wire < 16);
 
     // 1. Native STATPANELS StatValue::Atom must carry compact wire ID.
-    let (kind, stat_wire, dir, app_id) = vm.clients[&client]
+    let (kind, stat_wire, serial, app_id) = vm.clients[&client]
         .native
         .as_ref()
         .unwrap()
@@ -1436,7 +1517,7 @@ fn native_statpanels_and_missile_emit_compact_wire_ids() {
                 value: StatValue::Atom {
                     kind: 2,
                     id: token_wire,
-                    dir,
+                    serial,
                     app_id,
                 },
                 index: 0,
@@ -1444,15 +1525,15 @@ fn native_statpanels_and_missile_emit_compact_wire_ids() {
         )
     );
 
-    // 2. emit_missile start_atom must carry compact wire IDs for both mob and obj emitters.
+    // 2. emit_missile end_atom must carry compact wire IDs for both mob and obj targets.
     let mut frame = Frame::new(Value::Null, Value::Null);
     vm.call_global_pub(
         &mut frame,
         "missile",
         vec![
             (None, Value::Ref(token)),
-            (None, Value::Ref(mob)),
             (None, Value::Ref(end_turf)),
+            (None, Value::Ref(mob)),
         ],
     )
     .unwrap();
@@ -1461,8 +1542,8 @@ fn native_statpanels_and_missile_emit_compact_wire_ids() {
         "missile",
         vec![
             (None, Value::Ref(token)),
-            (None, Value::Ref(token)),
             (None, Value::Ref(end_turf)),
+            (None, Value::Ref(token)),
         ],
     )
     .unwrap();
@@ -1474,8 +1555,8 @@ fn native_statpanels_and_missile_emit_compact_wire_ids() {
         })
         .collect();
     assert_eq!(missiles.len(), 2);
-    assert_eq!(missiles[0].start_atom, Some((1, mob_wire)));
-    assert_eq!(missiles[1].start_atom, Some((2, token_wire)));
+    assert_eq!(missiles[0].end_atom, Some((1, mob_wire)));
+    assert_eq!(missiles[1].end_atom, Some((2, token_wire)));
 }
 
 #[test]
@@ -1876,7 +1957,7 @@ fn open_room(extra: &str) -> (tempfile::TempDir, Vm) {
 "#))
 }
 
-fn room_from(source: &str) -> (tempfile::TempDir, Vm) {
+pub(super) fn room_from(source: &str) -> (tempfile::TempDir, Vm) {
     let root = tempfile::tempdir().unwrap();
     let dme = root.path().join("room.dme");
     std::fs::write(
@@ -2702,6 +2783,134 @@ fn step_offsets_and_animations_keep_raw_pixel_offsets_without_folding_or_snappin
     vm.set_var(&Value::Ref(stepped), "step_y", Value::Num(0.)).unwrap();
     let frames = view(&mut vm, client, &rx);
     assert_eq!(sec(&frames, sid, 7), Some(streams::tests::bytes("0000000000000042")));
+}
+
+struct Eye {
+    _root: tempfile::TempDir,
+    vm: Vm,
+    client: ObjId,
+    rx: Receiver<WsPayload>,
+}
+
+impl Eye {
+    /// The room DreamDaemon 516.1689 was recorded in.
+    fn new() -> Self {
+        let (_root, mut vm) = room_from(r#"
+/client/authenticate = 0
+/world
+    maxx = 40
+    maxy = 40
+    view = 4
+/turf/icon = 'equipment.dmi'
+/mob/icon = 'equipment.dmi'
+/obj/car/icon = 'equipment.dmi'
+/mob/Login()
+    ..()
+    loc = locate(15, 11, 1)
+/client/proc/hide()
+    mob.invisibility = 61
+/client/proc/enter()
+    mob.loc = new /obj/car(mob.loc)
+/client/proc/trailer()
+    var/obj/car/C = mob.loc
+    C.loc = new /obj/car(C.loc)
+/client/proc/look(x)
+    pixel_x = x
+/client/proc/slide()
+    pixel_x = 12
+    pixel_y = 3
+    animate(src, pixel_x = 20, pixel_y = 5, time = 0.5, flags = ANIMATION_PARALLEL | ANIMATION_CONTINUE)
+/client/proc/blink()
+    animate(mob, pixel_x = 6, time = 0.5)
+"#);
+        let (client, rx) = connect(&mut vm, "driver");
+        let mut eye = Self { _root, vm, client, rx };
+        eye.see();
+        eye
+    }
+
+    fn see(&mut self) -> Vec<(u16, Vec<u8>)> {
+        view(&mut self.vm, self.client, &self.rx)
+    }
+
+    fn after(&mut self, name: &str, args: &[f32]) -> Vec<(u16, Vec<u8>)> {
+        let args = args.iter().map(|&n| (None, Value::Num(n))).collect();
+        self.vm.call_proc(Value::Ref(self.client), name, args, Value::Null).unwrap();
+        self.see()
+    }
+
+    fn mob(&self) -> ObjId {
+        self.vm.client_mob(self.client).unwrap()
+    }
+}
+
+fn body(frames: &[(u16, Vec<u8>)], kind: u16) -> String {
+    hex(&frames.iter().find(|f| f.0 == kind).unwrap_or_else(|| panic!("no {kind}")).1)
+}
+
+#[test]
+fn the_camera_follows_a_player_who_cannot_see_themselves() {
+    let mut eye = Eye::new();
+    let mob = eye.mob();
+    let me = wire(&eye.vm, eye.client, mob);
+    let hidden = eye.after("hide", &[]);
+    assert!(body(&hidden, 7).starts_with(&format!("010000000001{}", hex(&me.to_le_bytes()))));
+    assert!(hidden.iter().any(|(kind, look)| *kind == T_APPEARANCE && hex(look).ends_with("00043d")));
+    step(&mut eye.vm, mob, 1, 0);
+    let walked = eye.see();
+    assert!(body(&walked, 7).starts_with("0b0f000f00"));
+    assert_eq!(positioned_ids(&walked), [me]);
+}
+
+#[test]
+fn the_camera_sits_in_the_outermost_thing_a_player_is_inside() {
+    let mut eye = Eye::new();
+    let mob = eye.mob();
+    let frames = eye.after("enter", &[]);
+    let car = eye.vm.obj(mob).unwrap().loc.unwrap();
+    let seat = |eye: &Eye, id| format!("070e000e000a000a000002{}03", hex(&wire(&eye.vm, eye.client, id).to_le_bytes()));
+    assert!(body(&frames, 7).starts_with(&seat(&eye, car)));
+    let frames = eye.after("trailer", &[]);
+    let trailer = eye.vm.obj(car).unwrap().loc.unwrap();
+    assert!(body(&frames, 7).starts_with(&seat(&eye, trailer)));
+}
+
+#[test]
+fn a_client_pixel_offset_moves_the_camera_and_widens_the_view() {
+    let mut eye = Eye::new();
+    let frames = eye.after("look", &[10.]);
+    assert_eq!(body(&frames, 62), "28002800160015000e000d00090009000200020003000200");
+    let camera = body(&frames, 7);
+    assert!(camera.starts_with("870e000e000a000a00"), "{camera}");
+    assert!(camera.ends_with("300a0000000a000000000000000000000000000000000000"));
+    // One tile too wide stays, more than that goes back.
+    assert!(!eye.after("look", &[0.]).iter().any(|f| f.0 == 62));
+    eye.after("look", &[70.]);
+    let frames = eye.after("look", &[0.]);
+    assert_eq!(body(&frames, 62), "28002800150015000d000d00090009000200020002000200");
+}
+
+#[test]
+fn a_client_offset_animates_from_the_moment_it_is_set() {
+    let mut eye = Eye::new();
+    let frames = eye.after("slide", &[]);
+    assert_eq!(body(&frames, 62), "28002800160016000e000e00090009000200020003000300");
+    let camera = body(&frames, 7);
+    assert!(camera.contains("301400050014000500"), "{camera}");
+    let sent = body(&frames, 240);
+    assert!(sent.starts_with("05000000000000000000000101"));
+    assert!(sent.ends_with("0000003f010000000000010000000000"), "{sent}");
+    let mut offsets: Vec<_> = frames.iter().filter(|(kind, look)| *kind == T_APPEARANCE && look[4..].starts_with(b"client\0"))
+        .map(|(_, look)| hex(&look[look.len() - 9..])).collect();
+    offsets.sort();
+    assert_eq!(offsets, ["080c00030000000000", "081400050000000000"]);
+}
+
+#[test]
+fn a_one_tick_animation_reaches_the_client_before_it_is_over() {
+    let mut eye = Eye::new();
+    let packets = packets(&eye.after("blink", &[]));
+    assert_eq!((packets.len(), packets[0].elapsed_ds), (1, 0.));
 }
 
 #[test]

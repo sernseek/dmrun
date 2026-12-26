@@ -436,7 +436,8 @@ fn unchanged_atoms_keep_their_appearance_until_any_input_changes() {
         }
         vm.call_proc(Value::Ref(step), "change", vec![(None, Value::Num(n as f32))], Value::Null).unwrap();
         let next = looks(&mut vm);
-        assert_ne!(next, previous, "change {n} was missed");
+        // An area reaches DreamSeeker on its own, its tiles stay as they are.
+        assert_eq!(next == previous, n == 11, "change {n}");
         previous = next;
     }
 }
@@ -638,6 +639,159 @@ fn crowded_tiles_and_large_layer_lists_survive_a_single_view() {
         .any(|(kind, b)| *kind == T_APPEARANCE && &b[..4] == child));
 }
 
+/// The parts of a type 38 body the layer and cursor tests look at.
+struct Drawn {
+    name: String,
+    icon_state: String,
+    drop_zone: bool,
+    pointers: [(u8, u32); 3],
+    layers: [Vec<u32>; 2],
+    layer: f32,
+}
+
+fn drawn(frames: &[(u16, Vec<u8>)]) -> std::collections::BTreeMap<u32, Drawn> {
+    fn take<'a>(b: &mut &'a [u8], n: usize) -> &'a [u8] {
+        let (head, tail) = b.split_at(n);
+        *b = tail;
+        head
+    }
+    fn text(b: &mut &[u8]) -> String {
+        let end = b.iter().position(|&c| c == 0).unwrap();
+        let text = String::from_utf8_lossy(take(b, end)).into_owned();
+        take(b, 1);
+        text
+    }
+    let word = |b: &mut &[u8]| usize::from(u16::from_le_bytes(take(b, 2).try_into().unwrap()));
+    let long = |b: &mut &[u8]| u32::from_le_bytes(take(b, 4).try_into().unwrap());
+    frames.iter().filter(|f| f.0 == T_APPEARANCE).map(|(_, body)| {
+        let b = &mut &body[..];
+        let id = long(b);
+        let name = text(b);
+        take(b, 5);
+        let icon_state = text(b);
+        take(b, 1 + usize::from(!name.is_empty()));
+        text(b);
+        take(b, 10);
+        let drop_zone = take(b, 3)[0] & 1 != 0;
+        let pointers = std::array::from_fn(|_| match take(b, 1)[0] {
+            2 => (2, long(b)),
+            shape => (shape, 0),
+        });
+        take(b, 4);
+        let verbs = word(b);
+        take(b, 2 * verbs);
+        let layers = std::array::from_fn(|_| (0..word(b)).map(|_| long(b)).collect());
+        let layer = f32::from_le_bytes(take(b, 4).try_into().unwrap());
+        (id, Drawn { name, icon_state, drop_zone, pointers, layers, layer })
+    }).collect()
+}
+
+#[test]
+fn overlays_go_out_sorted_by_layer_however_they_were_added() {
+    // DD 516.1689: ascending at every depth, ties keep their order, planes do not count, negative layers become -1.
+    let (_root, mut vm) = room_from(r#"
+/client/authenticate = 0
+/world
+    maxx = 5
+    maxy = 5
+    view = 2
+/turf/icon = 'equipment.dmi'
+/obj/icon = 'equipment.dmi'
+/proc/lay(l, s, p = 0)
+    var/image/I = image('equipment.dmi', null, s, l)
+    I.plane = p
+    return I
+/obj/worn/New()
+    ..()
+    for(var/l in list(-14, -19, -1, -23, 4, -16, 3.5))
+        overlays += lay(l, "[l]")
+    overlays += lay(-19, "again")
+    underlays += lay(-14, "over")
+    underlays += lay(-19, "under")
+/obj/nested/New()
+    ..()
+    var/image/I = lay(-7, "outer")
+    I.overlays += lay(-2, "in2")
+    I.overlays += lay(-9, "in9")
+    I.overlays += lay(4, "in4")
+    overlays += I
+    overlays += lay(-8, "first")
+/obj/planes/New()
+    ..()
+    overlays = list(lay(-2, "a", 5), lay(-3, "b", -5), lay(-0.5, "c"), lay(-0.2, "d"), lay(6, "e", -3), lay(5, "f", 9), lay(0, "g"))
+/obj/sunk/layer = -5
+/world/New()
+    ..()
+    for(var/T in list(/obj/worn, /obj/nested, /obj/planes, /obj/sunk))
+        new T(locate(2, 2, 1))
+/mob/Login()
+    ..()
+    loc = locate(2, 2, 1)
+"#);
+    let (client, rx) = connect(&mut vm, "owner");
+    let seen = drawn(&view(&mut vm, client, &rx));
+    let states = |ids: &[u32]| ids.iter().map(|id| seen[id].icon_state.as_str()).collect::<Vec<_>>().join(" ");
+    let named = |name: &str| seen.values().find(|a| a.name == name).unwrap();
+    let worn = named("worn");
+    assert_eq!(states(&worn.layers[0]), "-23 -19 again -16 -14 -1 3.5 4");
+    assert_eq!(states(&worn.layers[1]), "under over");
+    assert_eq!(worn.layers[0].iter().map(|id| seen[id].layer).collect::<Vec<_>>(), [-1., -1., -1., -1., -1., -1., 3.5, 4.]);
+    let nested = named("nested");
+    assert_eq!(states(&nested.layers[0]), "first outer");
+    assert_eq!(states(&seen[&nested.layers[0][1]].layers[0]), "in9 in2 in4");
+    assert_eq!(states(&named("planes").layers[0]), "b a c d g f e");
+    assert_eq!(named("sunk").layer, -1.);
+}
+
+#[test]
+fn mouse_cursors_of_an_atom_reach_the_client() {
+    // DD 516.1689 rooms lay and lay2, pointers in the order over, drag, drop.
+    let (_root, mut vm) = room_from(r#"
+/client/authenticate = 0
+/world
+    maxx = 5
+    maxy = 5
+    view = 2
+/turf/icon = 'equipment.dmi'
+/obj/icon = 'equipment.dmi'
+/obj/none
+/obj/drag/mouse_drag_pointer = MOUSE_ACTIVE_POINTER
+/obj/hand/mouse_over_pointer = MOUSE_HAND_POINTER
+/obj/drop/mouse_drop_pointer = MOUSE_DROP_POINTER
+/obj/nodrop/mouse_drop_pointer = MOUSE_INACTIVE_POINTER
+/obj/zone/mouse_drop_zone = 1
+/obj/file/mouse_drag_pointer = 'equipment.dmi'
+/obj/state/mouse_drag_pointer = "body"
+/world/New()
+    ..()
+    for(var/T in typesof(/obj) - list(/obj, /obj/none))
+        new T(locate(2, 2, 1))
+/mob/Login()
+    ..()
+    loc = locate(2, 2, 1)
+"#);
+    let none = create(&mut vm, "/obj/none");
+    vm.relocate(none, Some(*vm.grid.get(&(2, 2, 1)).unwrap()));
+    let (client, rx) = connect(&mut vm, "owner");
+    let seen = drawn(&view(&mut vm, client, &rx));
+    let named = |name: &str| seen.values().find(|a| a.name == name).unwrap();
+    for (name, shapes) in [
+        ("none", [0, 0, 1]), ("drag", [0, 1, 1]), ("hand", [7, 0, 1]), ("drop", [0, 0, 4]), ("nodrop", [0, 0, 0]),
+        ("zone", [0, 0, 1]), ("file", [0, 2, 1]), ("state", [0, 2, 1]),
+    ] {
+        assert_eq!(named(name).pointers.map(|p| p.0), shapes, "{name}");
+        assert_eq!(named(name).drop_zone, name == "zone", "{name}");
+    }
+    for (name, state) in [("file", ""), ("state", "body")] {
+        let picture = &seen[&named(name).pointers[1].1];
+        assert_eq!((picture.icon_state.as_str(), picture.layer, picture.pointers), (state, -1., [(0, 0); 3]), "{name}");
+    }
+
+    vm.set_var(&Value::Ref(none), "mouse_drag_pointer", Value::Num(1.)).unwrap();
+    let changed = drawn(&view(&mut vm, client, &rx));
+    assert_eq!(changed.values().map(|a| a.pointers.map(|p| p.0)).collect::<Vec<_>>(), [[0, 1, 1]]);
+}
+
 #[test]
 fn nullspace_eye_still_receives_private_screen_edits_and_map_removals() {
     let (_root, mut vm) = room();
@@ -790,6 +944,18 @@ fn stock_png_icon_slot_is_announced_before_its_screen_appearance() {
         }
     }
     assert!(definition.is_some());
+}
+
+#[test]
+fn an_area_overlay_stays_out_of_the_tiles_under_it() {
+    let (_root, mut vm) = open_room("/client/proc/rain()\n    var/area/A = mob.loc.loc\n    A.overlays += image('equipment.dmi', \"badge\")");
+    let (client, rx) = connect(&mut vm, "wet");
+    view(&mut vm, client, &rx);
+    vm.call_proc(Value::Ref(client), "rain", vec![], Value::Null).unwrap();
+    let frames = view(&mut vm, client, &rx);
+    assert_eq!(kinds(&frames), [241]);
+    let looks = drawn(&frames);
+    assert_eq!((looks.len(), looks.values().filter(|look| look.layers[0].len() == 1).count()), (2, 1));
 }
 
 #[test]

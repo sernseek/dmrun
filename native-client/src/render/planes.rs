@@ -3435,7 +3435,7 @@ impl WgpuCompositor {
                     }
                 }
 
-                if let Some(tr) = pm.as_ref().and_then(|m| m.transform) {
+                if let Some(master) = pm.as_ref().filter(|m| m.transform.is_some()) {
                     let tr_final_ded = ded_slot.filter(|&ds| {
                         ds != plane_cur
                             && !(is_active_game_plate
@@ -3448,13 +3448,16 @@ impl WgpuCompositor {
                             depth_base
                         }
                     });
+                    // BYOND smooths plane transforms even when scene AA is off.
+                    // PIXEL_SCALE explicitly requests nearest-neighbor sampling.
+                    let smooth = !master.pixel_scale;
                     let u = build_transformed_relay_uniform_aa(
                         logical_size,
                         [0.; 2],
                         logical_size.map(|v| v * 0.5),
-                        Some(tr),
+                        master.transform,
                         pm_alpha,
-                        use_linear,
+                        use_linear && smooth,
                     );
                     self.ensure_transformed_relay_pipeline(device, 0);
                     let pipe = self.transformed_relay_pipelines[0]
@@ -3471,7 +3474,7 @@ impl WgpuCompositor {
                         key,
                         BgTexKey::PlaneTarget(dst),
                         u,
-                        use_linear,
+                        smooth,
                         post_slot_cursor,
                         draw_calls,
                     );
@@ -7484,6 +7487,7 @@ mod tests {
         masters.insert(
             22,
             Arc::new(PlaneMasterInfo {
+                pixel_scale: false,
                 plane_id: 22,
                 render_target: None,
                 blend_mode: 0,
@@ -7973,6 +7977,7 @@ mod tests {
 
     fn make_star_master(plane_id: i32, rt: Option<&str>, filters: Vec<AppearanceFilter>) -> Arc<PlaneMasterInfo> {
         Arc::new(PlaneMasterInfo {
+            pixel_scale: false,
             plane_id,
             render_target: rt.map(str::to_string),
             blend_mode: 0,
@@ -8478,6 +8483,7 @@ mod tests {
     fn multiz_smooth_lighting_without_world_fx_selects_active_deck_lighting_deterministically() {
         let mk_master = |plane_id: i32, rt: Option<&str>, blend_mode: u8| {
             Arc::new(PlaneMasterInfo {
+                pixel_scale: false,
                 plane_id,
                 transform: None,
                 alpha: 1.0,

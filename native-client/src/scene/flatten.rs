@@ -16,6 +16,8 @@ use std::sync::Arc;
 pub const FLOAT_PLANE: i32 = -32767;
 /// BYOND `PLANE_MASTER` appearance flag (`128`): marks a screen object as controlling its plane.
 pub const PLANE_MASTER: u32 = 128;
+/// BYOND `PIXEL_SCALE`: sample transformed pixels with nearest-neighbor filtering.
+pub(crate) const PIXEL_SCALE: u32 = 512;
 
 const RESET_COLOR: u32 = 2;
 /// BYOND `RESET_ALPHA` appearance flag (`4`): prevents inheriting alpha from parent/`loc`.

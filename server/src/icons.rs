@@ -2031,17 +2031,20 @@ mod pixel_tests {
                 r##"
 /var/global/lo_alpha
 /var/global/written_alpha
+/var/global/alpha_offset
 /var/global/empty_w
 /var/global/inserted_w
 /var/global/inserted_h
 /obj/lo
 /world/New()
     var/obj/lo/L = new()
-    // TG lighting_object 5x4 color matrix: aa = 0, ca = 1 -> opaque alpha 255
+    // An opaque output pixel can have an alpha multiplier of zero and an offset of one.
     L.color = list(1, 0.95, 0.92, 0,  1, 0.95, 0.92, 0,  1, 0.95, 0.92, 0,  1, 0.95, 0.92, 0,  0, 0, 0, 1)
     lo_alpha = L.alpha
     L.alpha = 128
     written_alpha = L.alpha
+    var/list/updated_color = L.color
+    alpha_offset = updated_color[20]
     var/icon/src_icon = icon('facings.dmi', "facings", SOUTH, 1)
     var/icon/cleaned = new /icon()
     empty_w = cleaned.Width()
@@ -2060,7 +2063,8 @@ mod pixel_tests {
                 let sym = vm.syms.get(name).unwrap();
                 vm.get_global_sym(sym).unwrap().unwrap().as_num().unwrap()
             };
-            assert_eq!(num("lo_alpha"), 255.0, "bytecode={bytecode}");
+            assert_eq!(num("lo_alpha"), 0.0, "bytecode={bytecode}");
+            assert_eq!(num("alpha_offset"), 1.0, "bytecode={bytecode}");
             assert_eq!(num("written_alpha"), 128.0, "bytecode={bytecode}");
             assert_eq!(num("empty_w"), 0.0, "bytecode={bytecode}");
             assert_eq!(num("inserted_w"), 3.0, "bytecode={bytecode}");

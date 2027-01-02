@@ -1908,11 +1908,9 @@ impl Vm {
             if let Some(Value::List(color)) = o.vars.get_sym(sym::COLOR) {
                 let color = color.borrow();
                 if let Some(aa) = color.items.get(15).and_then(Value::as_num) {
-                    // For 5x4 color matrices, an opaque source pixel (0,0,0,1) maps
-                    // to `aa + ca` (items[15] + items[19]). TG lighting_object uses
-                    // aa=0, ca=1 (opaque alpha=255), which getFlatIcon() inspects.
-                    let ca = color.items.get(19).and_then(Value::as_num).unwrap_or(0.0);
-                    return Ok(Value::Num(((aa + ca) * 255.0).clamp(0.0, 255.0).trunc()));
+                    // The alpha property reads the multiplier, not the final pixel's alpha.
+                    // The additive offset in the last row is independent.
+                    return Ok(Value::Num((aa * 255.0).clamp(0.0, 255.0).trunc()));
                 }
             }
         }
@@ -2450,9 +2448,6 @@ impl Vm {
                 if items.len() >= 16 {
                     items[12..15].fill(Value::Num(0.0));
                     items[15] = Value::Num(v.as_num().unwrap_or(0.0).clamp(0.0, 255.0) / 255.0);
-                    if items.len() >= 20 {
-                        items[19] = Value::Num(0.0);
-                    }
                     return self.set_var_sym(target, sym::COLOR, Value::list(items));
                 }
             }

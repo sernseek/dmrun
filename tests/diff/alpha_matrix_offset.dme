@@ -1,0 +1,12 @@
+/obj/lo
+/world/New()
+	var/obj/lo/L = new()
+	L.color = list(1, 0.95, 0.92, 0,  1, 0.95, 0.92, 0,  1, 0.95, 0.92, 0,  1, 0.95, 0.92, 0,  0, 0, 0, 1)
+	world.log << "before [L.alpha] [jointext(L.color,",")]"
+	var/icon/light = icon('icons/facings_cardinal.dmi', "facings", SOUTH, 1)
+	light.DrawBox("#00000064", 1, 1)
+	light.MapColors(arglist(L.color))
+	world.log << "mapped [light.GetPixel(1, 1)]"
+	L.alpha = 128
+	world.log << "after [L.alpha] [jointext(L.color,",")]"
+	del world
